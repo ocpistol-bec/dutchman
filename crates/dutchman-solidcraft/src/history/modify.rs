@@ -384,9 +384,9 @@ fn generated_output_bodies(
                     .flatten()
             })
             .filter(|member| member.get("kind").and_then(Value::as_str) == Some("body"));
-        if !result
+        if result
             .next()
-            .is_some_and(|member| member.get("id").and_then(Value::as_str) == Some(local))
+            .is_none_or(|member| member.get("id").and_then(Value::as_str) != Some(local))
             || result.next().is_some()
         {
             return Err("its generated body is not the producer's sole result body".to_owned());

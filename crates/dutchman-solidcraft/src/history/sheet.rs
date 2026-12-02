@@ -415,7 +415,12 @@ fn prove_picks(state: &Value, selected: &[Value], base: &Base) -> Result<Vec<Pic
         let (index, (a, b), face, rise, outer, outward) =
             match (base_matches.len(), tip_matches.len()) {
                 (1, 0) => {
-                    let (index, (a, b)) = base_matches[0];
+                    let Some((index, (a, b))) = base_matches.first().copied() else {
+                        return Err(
+                            "its input edge midpoint does not identify exactly one rebuilt edge"
+                                .to_owned(),
+                        );
+                    };
                     let face = i32::from(index >= base.perimeter);
                     let rise = if face == 1 {
                         base.growth
@@ -433,10 +438,19 @@ fn prove_picks(state: &Value, selected: &[Value], base: &Base) -> Result<Vec<Pic
                             z + base.thickness * gz,
                         ]
                     };
-                    (index, (*a, *b), face, rise, outer, base.outward[index % base.perimeter])
+                    let outward = base.outward.get(index % base.perimeter).copied().ok_or(
+                        "its input edge midpoint does not identify exactly one rebuilt edge"
+                            .to_owned(),
+                    )?;
+                    (index, (*a, *b), face, rise, outer, outward)
                 }
                 (0, 1) => {
-                    let (ti, tip) = tip_matches[0];
+                    let Some((ti, tip)) = tip_matches.first().copied() else {
+                        return Err(
+                            "its input edge midpoint does not identify exactly one rebuilt edge"
+                                .to_owned(),
+                        );
+                    };
                     let index = base.edges.len() + ti;
                     let outer = [
                         point[0] - base.thickness * tip.rise[0],
@@ -453,9 +467,7 @@ fn prove_picks(state: &Value, selected: &[Value], base: &Base) -> Result<Vec<Pic
                 }
             };
         // The base's thickness edges join its two faces and cannot grow a flange.
-        if ((2 * base.perimeter)..(3 * base.perimeter)).contains(&index)
-            || taken.contains(&index)
-        {
+        if ((2 * base.perimeter)..(3 * base.perimeter)).contains(&index) || taken.contains(&index) {
             return Err("its input edges repeat a pick or select a thickness edge".to_owned());
         }
         let direction = difference(b, a);
@@ -648,10 +660,13 @@ fn tip_edges(
             };
             let off = scale(parent_rise, height - thickness);
             let (a, b) = (*a, *b);
+            let Some(rise) = outward.get(edge % perimeter).copied() else {
+                continue;
+            };
             tips.push(Tip {
                 a: [a[0] + off[0], a[1] + off[1], a[2] + off[2]],
                 b: [b[0] + off[0], b[1] + off[1], b[2] + off[2]],
-                rise: outward[edge % perimeter],
+                rise,
             });
         }
     }
@@ -661,7 +676,11 @@ fn tip_edges(
 /// A stored `[x, y, z]` point.
 fn point3(value: &Value) -> Option<V3> {
     let a = value.as_array()?;
-    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])
+    Some([
+        a.first()?.as_f64()?,
+        a.get(1)?.as_f64()?,
+        a.get(2)?.as_f64()?,
+    ])
 }
 
 /// A length emitted as a bare number or an `"{x} mm"` string.
@@ -671,7 +690,10 @@ fn millimetres(value: Option<&Value>) -> Option<f64> {
         return Some(n);
     }
     let text = value.as_str()?;
-    text.strip_suffix(" mm")?.parse::<f64>().ok().filter(|n| n.is_finite())
+    text.strip_suffix(" mm")?
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
 }
 
 /// Preserve the existing rectangular edge-flange proof and edge ordering.
@@ -1068,7 +1090,14 @@ pub(super) struct SheetRule {
 impl SheetRule {
     /// The SolidCraft rule.
     pub(super) fn value(&self) -> Value {
-        rule(&self.name, self.thickness, self.radius, self.k_factor, self.relief_width, self.gap)
+        rule(
+            &self.name,
+            self.thickness,
+            self.radius,
+            self.k_factor,
+            self.relief_width,
+            self.gap,
+        )
     }
 }
 

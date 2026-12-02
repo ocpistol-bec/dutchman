@@ -3779,7 +3779,7 @@ impl App {
             if reveal == Some(Reveal::Results) {
                 area = area.vertical_scroll_offset(0.0);
             }
-            area.show(ui, |ui| cards(ui));
+            area.show(ui, cards);
         } else {
             cards(ui);
         }

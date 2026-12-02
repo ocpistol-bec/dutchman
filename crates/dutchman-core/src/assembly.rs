@@ -2073,10 +2073,10 @@ fn holder_has_only_its_origin_connector(
         return false;
     };
     if !same(&placement.transform, &IDENTITY)
-        || !inner
+        || inner
             .parts
             .get(placement.part)
-            .is_some_and(|part| !part.ir.geometry.bodies.is_empty())
+            .is_none_or(|part| part.ir.geometry.bodies.is_empty())
     {
         return false;
     }

@@ -129,7 +129,7 @@ impl Panel {
                 if ui.button("Clear").clicked() {
                     self.picked.clear();
                 }
-                ui.label(format!("{} of {} designs shown", shown, total));
+                ui.label(format!("{shown} of {total} designs shown"));
             });
             let query = self.query.trim().to_lowercase();
             egui::ScrollArea::vertical()

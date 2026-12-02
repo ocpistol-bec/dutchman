@@ -26,12 +26,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(err) = std::fs::write(output, serde_json::to_string_pretty(&wire).unwrap_or_default()) {
+    if let Err(err) = std::fs::write(
+        output,
+        serde_json::to_string_pretty(&wire).unwrap_or_default(),
+    ) {
         eprintln!("write failed: {err}");
         return ExitCode::FAILURE;
     }
     for loss in report.losses() {
-        eprintln!("{:?}", loss);
+        eprintln!("{loss:?}");
     }
     ExitCode::SUCCESS
 }

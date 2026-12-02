@@ -207,26 +207,21 @@ fn body_check(want: &Measured, got: &Measured, source: &Value, written: &Value) 
                 .pointer("/face_types/other")
                 .and_then(Value::as_u64)
                 .is_some_and(|n| n > 0);
-            let cylinder_counts = |counts: &Value| {
-                counts.get("cylinder").and_then(Value::as_u64).unwrap_or(0)
-            };
+            let cylinder_counts =
+                |counts: &Value| counts.get("cylinder").and_then(Value::as_u64).unwrap_or(0);
             let (want, got) = (cylinder_counts(&a), cylinder_counts(&b));
             // Cylinder counts may also differ by up to a third: curved
             // construction detail (flange corner wraps and seam fillets) is where
             // sheet-metal replays legitimately diverge from the source's.
             let cylinders_within_detail = want == got
-                || (want.max(got) > 0
-                    && want.abs_diff(got) as f64 <= 0.3 * want.max(got) as f64);
+                || (want.max(got) > 0 && want.abs_diff(got) as f64 <= 0.3 * want.max(got) as f64);
             let matches = if source_freeform {
-                ["plane", "cone", "sphere"]
-                    .into_iter()
-                    .all(|kind| {
-                        a.get(kind)
-                            .and_then(Value::as_u64)
-                            .zip(b.get(kind).and_then(Value::as_u64))
-                            .is_some_and(|(source, written)| written >= source)
-                    })
-                    && (got >= want || cylinders_within_detail)
+                ["plane", "cone", "sphere"].into_iter().all(|kind| {
+                    a.get(kind)
+                        .and_then(Value::as_u64)
+                        .zip(b.get(kind).and_then(Value::as_u64))
+                        .is_some_and(|(source, written)| written >= source)
+                }) && (got >= want || cylinders_within_detail)
             } else {
                 a.get("plane") == b.get("plane")
                     && a.get("cone") == b.get("cone")

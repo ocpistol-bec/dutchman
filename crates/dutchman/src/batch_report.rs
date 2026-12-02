@@ -70,9 +70,9 @@ pub fn first_reason(report: &Value) -> String {
         .filter(|reason| !reason.trim().is_empty())
         .find(|reason| {
             let lower = reason.to_lowercase();
-            !lower.contains("after the first")
-                && !lower.contains("downstream")
-                && !(lower.contains("follows") && lower.contains("blocker"))
+            !(lower.contains("after the first")
+                || lower.contains("downstream")
+                || (lower.contains("follows") && lower.contains("blocker")))
         });
     text("/error/message")
         .or(feature_reason)

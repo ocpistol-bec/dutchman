@@ -527,10 +527,10 @@ fn decode_unguarded(
         return Err(error);
     }
     // An assembly's geometry is in its parts' files, read afterwards.
-    if !drawings
-        && !decode_report.geometry_transferred()
+    if (ir.model.occurrences.is_empty() || format != Format::FreeCadDocument)
         && !format.is_assembly()
-        && !(format == Format::FreeCadDocument && !ir.model.occurrences.is_empty())
+        && !decode_report.geometry_transferred()
+        && !drawings
     {
         if format == Format::Step && step_holds_no_shapes(bytes) {
             return Err(Error::EmptyExport(EMPTY_STEP_MESSAGE.to_owned()));

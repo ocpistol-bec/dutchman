@@ -487,22 +487,37 @@ pub struct RestImported {
 }
 
 impl RestImported {
-    /// The first feature not converted in a design's rows, given as each row's status, name
-    /// and reason in timeline order; `None` when every feature converted. Rows of an
-    /// assembly are named "part: feature"; the first part to stop is the one reported.
+    /// Whether the retained timeline does not hold the row: it stops the history (blocked), or
+    /// it is neutral and unrecorded (not needed, without a reason naming the feature that
+    /// holds it). Rows that never build geometry of their own — sketches, datums, tree nodes
+    /// and reference images — are held whatever their status.
+    pub fn not_held(status: FeatureStatus, reason: Option<&str>, kind: &str) -> bool {
+        (status == FeatureStatus::Blocked
+            || (status == FeatureStatus::NotNeeded && reason.is_none()))
+            && !matches!(
+                kind,
+                "sketch" | "spatial_sketch" | "tree_node" | "reference_image"
+            )
+            && !kind.starts_with("datum")
+    }
+
+    /// The first feature not converted in a design's rows, given as each row's status, name,
+    /// reason and kind in timeline order; `None` when every feature converted. "Not
+    /// converted" is [`Self::not_held`]. Rows of an assembly are named "part: feature"; the
+    /// first part to stop is the one reported.
     pub fn find<'a>(
-        rows: impl IntoIterator<Item = (FeatureStatus, Option<&'a str>, Option<&'a str>)>,
+        rows: impl IntoIterator<Item = (FeatureStatus, Option<&'a str>, Option<&'a str>, &'a str)>,
     ) -> Option<Self> {
         let rows: Vec<_> = rows.into_iter().collect();
         let split = |name: &'a str| name.split_once(": ");
         let of_parts = !rows.is_empty()
             && rows
                 .iter()
-                .all(|(_, name, _)| name.is_some_and(|name| split(name).is_some()));
-        let blocked = rows
+                .all(|(_, name, _, _)| name.is_some_and(|name| split(name).is_some()));
+        let first = rows
             .iter()
-            .position(|(status, _, _)| *status == FeatureStatus::Blocked)?;
-        let (_, name, reason) = rows.get(blocked)?;
+            .position(|(status, _, reason, kind)| Self::not_held(*status, *reason, kind))?;
+        let (_, name, reason, _) = *rows.get(first)?;
         let name = name.unwrap_or("the next feature");
         let (part, from) = match split(name) {
             Some((part, from)) if of_parts => (Some(part), from),
@@ -510,8 +525,8 @@ impl RestImported {
         };
         let converted = rows
             .iter()
-            .take(blocked)
-            .filter(|(status, row, _)| {
+            .take(first)
+            .filter(|(status, row, _, _)| {
                 *status == FeatureStatus::Mapped
                     && (!of_parts || row.and_then(split).map(|(of, _)| of) == part)
             })
@@ -528,11 +543,14 @@ impl RestImported {
 
     /// The same, from a report's feature rows.
     pub fn of(features: &[FeatureOutcome]) -> Option<Self> {
-        Self::find(
-            features
-                .iter()
-                .map(|f| (f.status, f.name.as_deref(), f.reason.as_deref())),
-        )
+        Self::find(features.iter().map(|f| {
+            (
+                f.status,
+                f.name.as_deref(),
+                f.reason.as_deref(),
+                f.kind.as_str(),
+            )
+        }))
     }
 
     /// The sentence every report gives: "Features 1-7 are editable; from Hole 1 on, the
@@ -1440,21 +1458,26 @@ mod rest_imported_tests {
     use super::*;
 
     fn rows<'a>(
-        rows: &'a [(FeatureStatus, &'a str, Option<&'a str>)],
-    ) -> impl Iterator<Item = (FeatureStatus, Option<&'a str>, Option<&'a str>)> + 'a {
+        rows: &'a [(FeatureStatus, &'a str, Option<&'a str>, &'a str)],
+    ) -> impl Iterator<Item = (FeatureStatus, Option<&'a str>, Option<&'a str>, &'a str)> + 'a {
         rows.iter()
-            .map(|(status, name, reason)| (*status, Some(*name), *reason))
+            .map(|(status, name, reason, kind)| (*status, Some(*name), *reason, *kind))
     }
 
     #[test]
     fn a_part_says_where_its_editable_features_end() {
         use FeatureStatus::{Blocked, Mapped, NotNeeded};
         let table = [
-            (Mapped, "Sketch 1", None),
-            (NotNeeded, "Plane 1", None),
-            (Mapped, "Extrude 1", None),
-            (Blocked, "Hole 1", Some("hole is not mapped yet.")),
-            (Blocked, "Hole 2", Some("after the first blocking feature")),
+            (Mapped, "Sketch 1", None, "sketch"),
+            (NotNeeded, "Plane 1", None, "datum_plane"),
+            (Mapped, "Extrude 1", None, "extrude"),
+            (Blocked, "Hole 1", Some("hole is not mapped yet."), "hole"),
+            (
+                Blocked,
+                "Hole 2",
+                Some("after the first blocking feature"),
+                "hole",
+            ),
         ];
         let rest = RestImported::find(rows(&table)).unwrap();
         assert_eq!((rest.converted, rest.from.as_str()), (2, "Hole 1"));
@@ -1463,23 +1486,57 @@ mod rest_imported_tests {
             "Features 1\u{2013}2 are editable; from Hole 1 on, the part is one imported body. \
              Hole 1: hole is not mapped yet."
         );
-        let one = [(Mapped, "Sketch 1", None), (Blocked, "Loft 1", None)];
+        let one = [
+            (Mapped, "Sketch 1", None, "sketch"),
+            (Blocked, "Loft 1", None, "loft"),
+        ];
         assert_eq!(
             RestImported::find(rows(&one)).unwrap().sentence(),
             "Feature 1 is editable; from Loft 1 on, the part is one imported body."
         );
-        let all = [(Mapped, "Sketch 1", None)];
+        let all = [(Mapped, "Sketch 1", None, "sketch")];
         assert_eq!(RestImported::find(rows(&all)), None);
+    }
+
+    #[test]
+    fn a_neutral_feature_without_a_holder_starts_the_imported_rest() {
+        use FeatureStatus::{Blocked, Mapped, NotNeeded};
+        // An unchanged sheet-metal corner holds no timeline row of its own and names nothing
+        // that holds it: it starts the imported rest ahead of the first blocked feature.
+        let table = [
+            (Mapped, "Sketch 1", None, "sketch"),
+            (NotNeeded, "Corner 1", None, "sheet_metal_corner"),
+            (Mapped, "Extrude 1", None, "extrude"),
+            (Blocked, "Hole 1", Some("hole is not mapped yet."), "hole"),
+        ];
+        let rest = RestImported::find(rows(&table)).unwrap();
+        assert_eq!((rest.converted, rest.from.as_str()), (1, "Corner 1"));
+        assert_eq!(
+            rest.sentence(),
+            "Feature 1 is editable; from Corner 1 on, the part is one imported body."
+        );
+        // Sketches and datums without a holder never name the rest.
+        let held = [
+            (Mapped, "Sketch 1", None, "sketch"),
+            (NotNeeded, "Plane 1", None, "datum_plane"),
+            (NotNeeded, "Sketch 2", None, "sketch"),
+        ];
+        assert_eq!(RestImported::find(rows(&held)), None);
     }
 
     #[test]
     fn an_assembly_names_the_first_part_to_stop() {
         use FeatureStatus::{Blocked, Mapped};
         let table = [
-            (Mapped, "a.ipt: Sketch 1", None),
-            (Mapped, "a.ipt: Extrude 1", None),
-            (Mapped, "b.ipt: Sketch 1", None),
-            (Blocked, "b.ipt: Loft 1", Some("lofts are not mapped")),
+            (Mapped, "a.ipt: Sketch 1", None, "sketch"),
+            (Mapped, "a.ipt: Extrude 1", None, "extrude"),
+            (Mapped, "b.ipt: Sketch 1", None, "sketch"),
+            (
+                Blocked,
+                "b.ipt: Loft 1",
+                Some("lofts are not mapped"),
+                "loft",
+            ),
         ];
         let rest = RestImported::find(rows(&table)).unwrap();
         assert_eq!(rest.part.as_deref(), Some("b.ipt"));

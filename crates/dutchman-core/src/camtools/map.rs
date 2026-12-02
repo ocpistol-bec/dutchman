@@ -1122,7 +1122,7 @@ fn cutting_data(
             step("use-stepdown", "stepdown"),
             step("use-stepover", "stepover"),
         );
-        if (rpm > 0.0 && feed > 0.0) || (def.kind.spindleless() && feed > 0.0) {
+        if (def.kind.spindleless() || rpm > 0.0) && feed > 0.0 {
             turning.push(css.then(|| (round6(vc), round6(fpr))));
             usable.push((
                 name,

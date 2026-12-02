@@ -1031,9 +1031,9 @@ impl<'a> Context<'a> {
         for parameter in &model.ir.model.parameters {
             if parameter.name == name {
                 return match parameter.value.as_ref() {
-                    Some(cadmpeg_ir::features::parameters::ParameterValue::Length(
-                        length,
-                    )) => Some(length.get()),
+                    Some(cadmpeg_ir::features::parameters::ParameterValue::Length(length)) => {
+                        Some(length.get())
+                    }
                     _ => None,
                 };
             }
@@ -2095,7 +2095,7 @@ fn orient_unequal(
     at: usize,
     added: usize,
     cuts: &[blend::Cut],
-    replay: &mut impl FnMut(&History, &[u64], bool) -> Replayed,
+    replay: &mut impl FnMut(&History, &[u64], bool, bool) -> Replayed,
 ) -> Result<bool, String> {
     let mut flipped = false;
     for index in at..=at.saturating_add(added) {
@@ -2124,7 +2124,7 @@ fn orient_unequal(
                     fields.insert("flip".to_owned(), Value::Bool(true));
                 }
             }
-            match replay(history, &[id], false)?.first() {
+            match replay(history, &[id], false, false)?.first() {
                 Some(Ok(after)) if blend::cut_as(cuts, &body, &after.bodies) => {
                     flipped |= flip;
                     settled = true;
@@ -2148,9 +2148,8 @@ fn orient_unequal(
 
 /// What proving a pending feature settled.
 enum Proven {
-    /// The blend is proven and emitted, with `added` additional per-body operations; `flipped`
-    /// when an unequal chamfer had to take SolidCraft's other face first.
-    Bodies { added: usize, flipped: bool },
+    /// The blend is proven and emitted, with `added` additional per-body operations.
+    Bodies { added: usize },
     /// A sweep path bound to the unique earlier body carrying all its edges.
     Path,
     /// A face profile's sketch rewritten on the other side of its plane, if it had to be.
@@ -2161,11 +2160,12 @@ enum Proven {
 
 /// Proves the input edges of every blend of a history that maps, on the bodies `replay`
 /// gives for the history before each blend (`replay(history, after)` with the ids of the
-/// features each blend follows), and names its body. A blend that cannot be proven blocks
-/// the history with the reason; without a replay (`replay` returning `Err`) none can be.
+/// features each blend follows), and names its body. A blend that cannot be proven leaves
+/// the timeline: its feature is dropped and the features mapped after it keep rebuilding on
+/// the body the source left them on. Without a replay (`replay` returning `Err`) none can be.
 pub(crate) fn prove_blends(
     mapping: &mut Mapping,
-    mut replay: impl FnMut(&History, &[u64], bool) -> Replayed,
+    mut replay: impl FnMut(&History, &[u64], bool, bool) -> Replayed,
     mut measure: impl FnMut(&History, std::time::Duration) -> infer::Fit,
 ) {
     let Ok(history) = &mut mapping.result else {
@@ -2174,33 +2174,33 @@ pub(crate) fn prove_blends(
     if history.blends.is_empty() {
         return;
     }
-    let after: Vec<Option<u64>> = history
-        .blends
-        .iter()
-        .map(|pending| {
-            pending
-                .feature
-                .checked_sub(1)
-                .and_then(|before| history.features.get(before))
-                .and_then(|feature| feature.get("id"))
-                .and_then(Value::as_u64)
-        })
-        .collect();
-    let steps: Vec<u64> = after.iter().flatten().copied().collect();
-    let mut replayed = if steps.is_empty() {
-        Ok(Vec::new())
-    } else {
-        let faces = history
-            .blends
-            .iter()
-            .any(|pending| pending.face.is_some() || pending.needs_faces());
-        replay(history, &steps, faces)
-    };
     let blends = std::mem::take(&mut history.blends);
-    let mut step = 0usize;
-    let mut first = None;
     let mut inserted = 0usize;
-    for (index, (pending, marker)) in blends.iter().zip(&after).enumerate() {
+    let mut dropped = 0usize;
+    let mut stop_reason = None;
+    for pending in blends.iter() {
+        // A blend is proven against the history before its OWN predecessor, not a shared
+        // prefix that reaches the last blend: an earlier blend never waits on a later
+        // blend's slow features, and a blend that rewrites the history is re-replayed by
+        // the next iteration against the rewritten history. A predecessor lost to an
+        // earlier drop is replaced by the feature that now stands in its place.
+        let at = pending
+            .feature
+            .saturating_add(inserted)
+            .saturating_sub(dropped);
+        let marker = history
+            .features
+            .get(at.saturating_sub(1))
+            .and_then(|feature| feature.get("id"))
+            .and_then(Value::as_u64);
+        let replayed = match marker {
+            None => Ok(Vec::new()),
+            Some(pred) => {
+                let faces = pending.face.is_some() || pending.needs_faces();
+                let circles = pending.needs_circle_carriers();
+                replay(history, &[pred], faces, circles)
+            }
+        };
         let proven = match (marker, &replayed) {
             (None, _) => Err(if pending.path {
                 "no feature before it builds a body carrying its path".to_owned()
@@ -2212,9 +2212,8 @@ pub(crate) fn prove_blends(
                  it, and there is none: {why}"
             )),
             (Some(_), Ok(bodies)) => {
-                let at = bodies.get(step);
-                step = step.saturating_add(1);
-                match at {
+                let step = bodies.first();
+                match step {
                     Some(Ok(before)) => match &pending.face {
                         None => blend::prove(pending, &before.bodies, &before.faces).and_then(
                             |selections| {
@@ -2223,7 +2222,7 @@ pub(crate) fn prove_blends(
                                         return Err("its input edge path crosses several rebuilt bodies, which is not supported yet".to_owned());
                                     };
                                     let fields = history.features
-                                        .get_mut(pending.feature.saturating_add(inserted))
+                                        .get_mut(at)
                                         .and_then(Value::as_object_mut)
                                         .ok_or("the mapped sweep is missing")?;
                                     fields.insert("path_body".to_owned(), json!(selection.body));
@@ -2243,15 +2242,11 @@ pub(crate) fn prove_blends(
                                     })
                                     .transpose()?;
                                 let added = selections.len().saturating_sub(1);
-                                let at = pending.feature.saturating_add(inserted);
                                 split_blend(history, at, pending.outcome, selections)?;
-                                let flipped = match cuts {
-                                    Some(cuts) => {
-                                        orient_unequal(history, at, added, &cuts, &mut replay)?
-                                    }
-                                    None => false,
-                                };
-                                Ok(Proven::Bodies { added, flipped })
+                                if let Some(cuts) = cuts {
+                                    orient_unequal(history, at, added, &cuts, &mut replay)?;
+                                }
+                                Ok(Proven::Bodies { added })
                             },
                         ),
                         Some(face) => face_profile::prove(face, before).and_then(|mirrored| {
@@ -2277,11 +2272,10 @@ pub(crate) fn prove_blends(
         // A last blend whose edges the proof cannot pin down: measure the nearby rebuilt edges.
         let proven = match proven {
             Err(reason) if pending.face.is_none() && reason.starts_with(blend::UNPROVEN) => {
-                let at = pending.feature.saturating_add(inserted);
                 let bodies = replayed
                     .as_ref()
                     .ok()
-                    .and_then(|steps| steps.get(step.saturating_sub(1)))
+                    .and_then(|steps| steps.first())
                     .and_then(|replay| replay.as_ref().ok())
                     .map(|replay| &replay.bodies);
                 match bodies.and_then(|bodies| {
@@ -2302,10 +2296,7 @@ pub(crate) fn prove_blends(
                             if let Some(outcome) = mapping.features.get_mut(pending.outcome) {
                                 outcome.inferred = Some(inferred);
                             }
-                            Proven::Bodies {
-                                added,
-                                flipped: false,
-                            }
+                            Proven::Bodies { added }
                         })
                     }
                     Some(Err(why)) => Err(format!("{reason}; {why}")),
@@ -2317,27 +2308,11 @@ pub(crate) fn prove_blends(
         let admitted = proven.is_ok();
         match proven {
             Ok(proven @ (Proven::Bodies { .. } | Proven::Path)) => {
-                let (added, changed) = match proven {
-                    Proven::Bodies { added, flipped } => (added, flipped),
-                    _ => (0, true),
+                let added = match proven {
+                    Proven::Bodies { added, .. } => added,
+                    _ => 0,
                 };
                 inserted = inserted.saturating_add(added);
-                if (added > 0 || changed) && index.saturating_add(1) < blends.len() {
-                    // Later blends must see all per-body operations, including earlier
-                    // radius groups, as written. Their original last IDs remain rollback markers.
-                    let remaining: Vec<u64> = after
-                        .iter()
-                        .skip(index.saturating_add(1))
-                        .flatten()
-                        .copied()
-                        .collect();
-                    let faces = blends
-                        .iter()
-                        .skip(index.saturating_add(1))
-                        .any(|p| p.face.is_some() || p.needs_faces());
-                    replayed = replay(history, &remaining, faces);
-                    step = 0;
-                }
             }
             // The face's sketch on the other side, which runs along the face's outward normal.
             Ok(Proven::Sketch(mirrored)) => {
@@ -2354,46 +2329,13 @@ pub(crate) fn prove_blends(
                             fields.insert(key.to_owned(), value.clone());
                         }
                     }
-                    if index.saturating_add(1) < blends.len() {
-                        // The extrude now runs the other way, so later proofs need a replay
-                        // of the history as it will be written, not the one before the flip.
-                        let remaining: Vec<u64> = after
-                            .iter()
-                            .skip(index.saturating_add(1))
-                            .flatten()
-                            .copied()
-                            .collect();
-                        let faces = blends
-                            .iter()
-                            .skip(index.saturating_add(1))
-                            .any(|pending| pending.face.is_some() || pending.needs_faces());
-                        replayed = replay(history, &remaining, faces);
-                        step = 0;
-                    }
                 }
             }
             Ok(Proven::Hole(direction)) => {
-                let target = history
-                    .features
-                    .get_mut(pending.feature.saturating_add(inserted));
+                let target = history.features.get_mut(at);
                 let value = serde_json::json!(direction);
                 if let Some(fields) = target.and_then(Value::as_object_mut) {
-                    let changed = fields.get("direction") != Some(&value);
                     fields.insert("direction".to_owned(), value);
-                    if changed && index.saturating_add(1) < blends.len() {
-                        let remaining: Vec<u64> = after
-                            .iter()
-                            .skip(index.saturating_add(1))
-                            .flatten()
-                            .copied()
-                            .collect();
-                        let faces = blends
-                            .iter()
-                            .skip(index.saturating_add(1))
-                            .any(|p| p.face.is_some() || p.needs_faces());
-                        replayed = replay(history, &remaining, faces);
-                        step = 0;
-                    }
                 }
             }
             Err(reason) => {
@@ -2401,57 +2343,94 @@ pub(crate) fn prove_blends(
                     outcome.status = FeatureStatus::Blocked;
                     outcome.reason = Some(reason.clone());
                 }
-                first.get_or_insert_with(|| {
-                    (pending.outcome, format!("{}: {reason}", pending.subject))
-                });
+                stop_reason.get_or_insert_with(|| format!("{}: {reason}", pending.subject));
+                drop_unproven_blend(history, at);
+                dropped = dropped.saturating_add(1);
             }
         }
-        let at = pending.feature.saturating_add(inserted);
-        let result_proof = history
-            .features
-            .get_mut(at)
-            .and_then(Value::as_object_mut)
-            .and_then(|fields| fields.remove(extrude::BASE_FACE_RESULT))
-            .and_then(|value| value.as_bool());
-        if admitted && result_proof.is_some() {
-            // Matching the selected face on the imported base proves its boundary and
-            // outward side, but not that the base and the feature share the source's
-            // result frame. Never guess a translation or choose the opposite end face.
-            let final_state = result_proof == Some(true) && history.stop.is_none();
-            let fit = if final_state {
-                measure(history, infer::MEASURE_BUDGET)
-            } else {
-                infer::Fit::Unknown
-            };
-            let refusal = match fit {
-                infer::Fit::Matches(measure)
-                    if measure.deviation.is_some_and(|deviation| deviation.within()) => None,
-                infer::Fit::Matches(measure) if measure.deviation.is_some() => {
-                    measure.deviation.map(|deviation| format!(
-                        "a face extrude on an imported base is not supported yet without a matching source result check: surfaces differ by {:.6} mm",
-                        deviation.max
-                    ))
+        if admitted {
+            let result_proof = history
+                .features
+                .get_mut(at)
+                .and_then(Value::as_object_mut)
+                .and_then(|fields| fields.remove(extrude::BASE_FACE_RESULT))
+                .and_then(|value| value.as_bool());
+            if result_proof.is_some() {
+                // Matching the selected face on the imported base proves its boundary and
+                // outward side, but not that the base and the feature share the source's
+                // result frame. Never guess a translation or choose the opposite end face.
+                let final_state = result_proof == Some(true) && history.stop.is_none();
+                let fit = if final_state {
+                    measure(history, infer::MEASURE_BUDGET)
+                } else {
+                    infer::Fit::Unknown
+                };
+                let refusal = match fit {
+                    infer::Fit::Matches(measure)
+                        if measure.deviation.is_some_and(|deviation| deviation.within()) => None,
+                    infer::Fit::Matches(measure) if measure.deviation.is_some() => {
+                        measure.deviation.map(|deviation| format!(
+                            "a face extrude on an imported base is not supported yet without a matching source result check: surfaces differ by {:.6} mm",
+                            deviation.max
+                        ))
+                    }
+                    infer::Fit::Differs(why) => Some(format!(
+                        "a face extrude on an imported base is not supported yet without a matching source result check: {why}"
+                    )),
+                    infer::Fit::Unknown | infer::Fit::Matches(_) => Some(
+                        "a face extrude on an imported base is not supported yet without a matching source result check".to_owned()
+                    ),
+                };
+                if let Some(reason) = refusal {
+                    if let Some(outcome) = mapping.features.get_mut(pending.outcome) {
+                        outcome.status = FeatureStatus::Blocked;
+                        outcome.reason = Some(reason.clone());
+                    }
+                    stop_reason.get_or_insert_with(|| format!("{}: {reason}", pending.subject));
+                    drop_unproven_blend(history, at);
+                    dropped = dropped.saturating_add(1);
                 }
-                infer::Fit::Differs(why) => Some(format!(
-                    "a face extrude on an imported base is not supported yet without a matching source result check: {why}"
-                )),
-                infer::Fit::Unknown | infer::Fit::Matches(_) => Some(
-                    "a face extrude on an imported base is not supported yet without a matching source result check".to_owned()
-                ),
-            };
-            if let Some(reason) = refusal {
-                if let Some(outcome) = mapping.features.get_mut(pending.outcome) {
-                    outcome.status = FeatureStatus::Blocked;
-                    outcome.reason = Some(reason.clone());
-                }
-                first.get_or_insert_with(|| {
-                    (pending.outcome, format!("{}: {reason}", pending.subject))
-                });
             }
         }
     }
-    if let Some((source, reason)) = first {
-        shorten(mapping, source, reason);
+    if dropped > 0 {
+        history.mapped = mapping
+            .features
+            .iter()
+            .filter(|feature| {
+                matches!(
+                    feature.status,
+                    FeatureStatus::Mapped | FeatureStatus::NotNeeded
+                )
+            })
+            .count();
+        history.not_needed = mapping
+            .features
+            .iter()
+            .filter(|feature| feature.status == FeatureStatus::NotNeeded)
+            .count();
+        history.reapplied = mapping
+            .features
+            .iter()
+            .filter(|feature| feature.status == FeatureStatus::Mapped && feature.reapplied)
+            .count();
+        if history.stop.is_none() {
+            history.stop = stop_reason;
+        }
+    }
+}
+
+/// A blend whose input never proves: its feature leaves the timeline, so the features mapped
+/// after it keep rebuilding on the body the source left them on.
+fn drop_unproven_blend(history: &mut History, at: usize) {
+    let Some(removed) = history.features.get(at).cloned() else {
+        return;
+    };
+    history.features.remove(at);
+    if let Some(id) = removed.get("id").and_then(Value::as_u64) {
+        history.stored_bodies.remove(&id);
+        history.measured.remove(&id);
+        history.unconfirmed.remove(&id);
     }
 }
 
@@ -4026,7 +4005,7 @@ mod tests {
         };
         // A is cut as the source has it unflipped, B only flipped.
         let mut replays = 0;
-        let mut replay = |history: &History, _: &[u64], _: bool| -> Replayed {
+        let mut replay = |history: &History, _: &[u64], _: bool, _: bool| -> Replayed {
             replays += 1;
             let flipped = |id: u64| {
                 history

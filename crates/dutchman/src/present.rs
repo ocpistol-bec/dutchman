@@ -924,6 +924,7 @@ fn rest_imported(report: &Value) -> Option<dutchman_core::RestImported> {
             status,
             row.get("name").and_then(Value::as_str),
             row.get("reason").and_then(Value::as_str),
+            row.get("kind").and_then(Value::as_str).unwrap_or(""),
         ))
     }))
 }

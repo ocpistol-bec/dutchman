@@ -95,8 +95,9 @@ const GEOMETRY: &str = "geometry";
 /// What the report says turned history off, unless a front end names its own choice.
 const IMPORT_ONLY_REASON: &str = "--import-only";
 
-/// The least time the final opening check gets: a large assembly takes minutes to open.
-pub const OPENING_CHECK_FLOOR: Duration = Duration::from_secs(15 * 60);
+/// The least time a SolidCraft check of the written design gets: a large assembly takes
+/// minutes to open, and replaying a large part's retained history takes the same.
+pub const CHECK_FLOOR: Duration = Duration::from_secs(15 * 60);
 
 /// Writes `.sc` designs.
 #[derive(Clone, Debug)]
@@ -453,7 +454,7 @@ impl SolidCraftWriter {
     }
 
     /// The whole time the final opening check of the written design may take. By default it is
-    /// its own budget, at least [`OPENING_CHECK_FLOOR`], never what the replay checks left over.
+    /// its own budget, at least [`CHECK_FLOOR`], never what the replay checks left over.
     pub fn opening_timeout(mut self, timeout: Duration) -> Self {
         self.opening_timeout = Some(timeout);
         self
@@ -461,7 +462,7 @@ impl SolidCraftWriter {
 
     fn opening_budget(&self) -> Duration {
         self.opening_timeout
-            .unwrap_or_else(|| self.timeout.max(OPENING_CHECK_FLOOR))
+            .unwrap_or_else(|| self.timeout.max(CHECK_FLOOR))
     }
 
     /// Whether `model` can be written at all: `Err` with the reason a conversion would fail
@@ -727,7 +728,7 @@ impl SolidCraftWriter {
             if let Err(why) = verify::find_cli(&self.replay) {
                 history::prove_blends(
                     mapping,
-                    |_, _, _| Err(why.clone()),
+                    |_, _, _, _| Err(why.clone()),
                     |_, _| history::infer::Fit::Unknown,
                 );
             }
@@ -747,14 +748,9 @@ impl SolidCraftWriter {
     ) -> Result<(), Error> {
         let mut remaining = self.timeout;
         let mut failure = None;
-        let mut circles = false;
         history::prove_blends(
             mapping,
-            |history, after, faces| {
-                circles |= history
-                    .blends
-                    .iter()
-                    .any(|pending| pending.needs_circle_carriers());
+            |history, after, faces, circles| {
                 if let Some(why) = self.memory_refusal() {
                     return Err(why);
                 }
@@ -956,11 +952,13 @@ impl SolidCraftWriter {
         }
         let cli = self.selected_evaluator(&self.verification);
         let started = dutchman_core::time::Instant::now();
+        // The retained history's replay is as slow to open as the written design itself.
+        let budget = self.timeout.max(CHECK_FLOOR);
         let _checking = progress.map(|p| {
             p.step(
                 dutchman_core::StepKind::CheckingPrefix,
                 Some(&model.name),
-                Some(self.timeout),
+                Some(budget),
                 Some(dutchman_core::progress_words::prefix_limit()),
             )
         });
@@ -981,7 +979,7 @@ impl SolidCraftWriter {
                     )))
                 }
             };
-            let Some(remaining) = self.timeout.checked_sub(started.elapsed()) else {
+            let Some(remaining) = budget.checked_sub(started.elapsed()) else {
                 return Ok(Check::Partial(format!(
                     "{summary}; prefix unverified: replay timed out"
                 )));
@@ -1002,8 +1000,8 @@ impl SolidCraftWriter {
                     // from the right one when both are centred alike. The final shape can,
                     // where nothing after the prefix builds material.
                     let conflict = if differs.is_none() {
-                        let budget = self.timeout.saturating_sub(started.elapsed());
-                        self.prefix_conflict(model, history, step, cli.as_ref(), budget)
+                        let rest = budget.saturating_sub(started.elapsed());
+                        self.prefix_conflict(model, history, step, cli.as_ref(), rest)
                     } else {
                         None
                     };
@@ -1012,9 +1010,9 @@ impl SolidCraftWriter {
                     }
                     let Ok(history) = &mapping.result else { break };
                     if !checkpoint_verified && (differs.is_some() || conflict.is_some()) {
-                        let budget = self.timeout.saturating_sub(started.elapsed());
+                        let rest = budget.saturating_sub(started.elapsed());
                         if let Some(stop) =
-                            self.checkpoint_stop(model, history, step, cli.as_ref(), budget)
+                            self.checkpoint_stop(model, history, step, cli.as_ref(), rest)
                         {
                             checkpoint_verified = true;
                             let Some((source, reason)) = stop else {
@@ -1059,7 +1057,13 @@ impl SolidCraftWriter {
                     let rest = mapping
                         .features
                         .iter()
-                        .find(|feature| feature.status == dutchman_core::FeatureStatus::Blocked)
+                        .find(|feature| {
+                            dutchman_core::RestImported::not_held(
+                                feature.status,
+                                feature.reason.as_deref(),
+                                &feature.kind,
+                            )
+                        })
                         .and_then(|feature| feature.name.clone());
                     if let Ok(history) = &mut mapping.result {
                         history.replayed_bodies = names;
@@ -2281,7 +2285,7 @@ pub fn mapped_history(model: &Model, report: &mut Report) -> MappedHistory {
     // Blends are proven only on SolidCraft's replay of the history before them.
     history::prove_blends(
         &mut mapping,
-        |_, _, _| Err("only a SolidCraft design is replayed to find them".to_owned()),
+        |_, _, _, _| Err("only a SolidCraft design is replayed to find them".to_owned()),
         |_, _| history::infer::Fit::Unknown,
     );
     for feature in &mut mapping.features {
